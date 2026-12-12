@@ -492,6 +492,10 @@ impl Transcript {
             .collect()
     }
 
+    pub fn contains_uuid(&self, uuid: &str) -> bool {
+        self.index_by_uuid.contains_key(uuid)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }

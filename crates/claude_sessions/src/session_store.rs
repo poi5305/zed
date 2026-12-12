@@ -339,20 +339,21 @@ struct FollowedConversation {
     /// The bytes at the start of the file that the read which began this conversation
     /// passed over, none of which are in `transcript`.
     skipped_bytes: u64,
-    /// The conversation is being read again from the start with a larger window. What is
-    /// on screen stays until that read has caught up with it, and is replaced by it then.
+    /// The conversation being read again from the start with a larger window. What is on
+    /// screen stays, and goes on being read from where it was, until the reload has read
+    /// as far, and is replaced by it then.
     reload: Option<Reload>,
-    /// While `reload` is set: where in the file the records already absorbed end. Those
-    /// were noted into the live state when they arrived.
-    noted_through: u64,
 }
 
 /// What a conversation read again with more history has gathered so far. A read arrives in
 /// chunks, and a conversation drawn from the first few of them would end long before the
-/// one it replaces.
+/// one it replaces. Nothing it reads is noted into the live state: the conversation's own
+/// read notes what is appended meanwhile, at offsets no filtered line can shift.
 struct Reload {
     transcript: Transcript,
     skipped_bytes: u64,
+    offset: u64,
+    pending: Vec<u8>,
 }
 
 impl FollowedConversation {
@@ -366,7 +367,6 @@ impl FollowedConversation {
             window: TAIL_FIRST_READ_WINDOW_BYTES,
             skipped_bytes: 0,
             reload: None,
-            noted_through: 0,
         }
     }
 
@@ -1132,19 +1132,14 @@ impl ClaudeSessionStore {
             .window
             .max(delivered)
             .saturating_add(TAIL_FIRST_READ_WINDOW_BYTES);
-        conversation.noted_through = conversation
-            .offset
-            .saturating_sub(conversation.pending.len() as u64);
-        // A read already in flight began at the old offset, which is how it is told
-        // apart from the one this starts and dropped when it lands.
-        conversation.offset = 0;
-        conversation.pending.clear();
         conversation.reload = Some(Reload {
             transcript: match target {
                 TranscriptTarget::Main => Transcript::new(),
                 TranscriptTarget::Subagent { .. } => Transcript::for_sidechain(),
             },
             skipped_bytes: 0,
+            offset: 0,
+            pending: Vec::new(),
         });
         cx.notify();
     }
@@ -2443,7 +2438,7 @@ impl ClaudeSessionStore {
                     break;
                 };
 
-                for (target, session_id, state, window) in requests {
+                for (target, session_id, state, window, for_reload) in requests {
                     let progress = match &target {
                         TranscriptTarget::Main => source
                             .tail_transcript_within(session_id.clone(), state, window)
@@ -2472,7 +2467,11 @@ impl ClaudeSessionStore {
 
                     if this
                         .update(cx, |this, cx| {
-                            this.apply_tail_progress(&session_id, &target, progress, cx)
+                            if for_reload {
+                                this.apply_reload_progress(&session_id, &target, progress, cx)
+                            } else {
+                                this.apply_tail_progress(&session_id, &target, progress, cx)
+                            }
                         })
                         .is_err()
                     {
@@ -2511,28 +2510,45 @@ impl ClaudeSessionStore {
     /// target it belongs to, so a read is never issued for one conversation with the
     /// other's offset — both start at zero, and nothing further down could tell them
     /// apart afterwards.
-    fn tail_read_requests(&self) -> Vec<(TranscriptTarget, String, TailState, u64)> {
+    ///
+    /// A conversation being read again with more history has a second read, flagged
+    /// `true`, for the reload.
+    fn tail_read_requests(&self) -> Vec<(TranscriptTarget, String, TailState, u64, bool)> {
         let Some(session_id) = self.followed_session_id.clone() else {
             return Vec::new();
         };
 
-        let mut requests = vec![(
-            TranscriptTarget::Main,
-            session_id.clone(),
-            self.main_conversation.state(),
-            self.main_conversation.window,
-        )];
+        let mut conversations = vec![(TranscriptTarget::Main, &self.main_conversation)];
         if let Some(conversation) = self
             .subagent_conversation
             .as_ref()
             .filter(|_| matches!(self.transcript_target, TranscriptTarget::Subagent { .. }))
         {
+            conversations.push((self.transcript_target.clone(), conversation));
+        }
+
+        let mut requests = Vec::new();
+        for (target, conversation) in conversations {
             requests.push((
-                self.transcript_target.clone(),
-                session_id,
+                target.clone(),
+                session_id.clone(),
                 conversation.state(),
                 conversation.window,
+                false,
             ));
+            if let Some(reload) = &conversation.reload {
+                requests.push((
+                    target,
+                    session_id.clone(),
+                    TailState {
+                        path: conversation.path.clone(),
+                        offset: reload.offset,
+                        pending: reload.pending.clone(),
+                    },
+                    conversation.window,
+                    true,
+                ));
+            }
         }
         requests
     }
@@ -2963,22 +2979,6 @@ impl ClaudeSessionStore {
         }
 
         let path_changed = conversation.path != progress.path;
-        let reloading = conversation.reload.is_some() && !progress.restarted;
-        // A read that replaces the conversation on screen delivers its records again, and
-        // only the ones past where it had been read to are news. Each chunk is placed in
-        // the file by where its first line began: the skipped bytes for the first chunk,
-        // and for a later one the offset it was read from less the unfinished line it
-        // carried over.
-        let noted_through = reloading.then(|| {
-            let first_line_start = if progress.start_offset == 0 {
-                progress.skipped_bytes
-            } else {
-                progress
-                    .start_offset
-                    .saturating_sub(conversation.pending.len() as u64)
-            };
-            (first_line_start, conversation.noted_through)
-        });
 
         // Cleared by a read that is actually absorbed rather than by any read that
         // succeeds, so that a stale one cannot report the transcript as readable again.
@@ -2993,93 +2993,137 @@ impl ClaudeSessionStore {
                 TranscriptTarget::Main => Transcript::new(),
                 TranscriptTarget::Subagent { .. } => Transcript::for_sidechain(),
             };
-            // A replaced file is another conversation, which starts from one page.
+            // A replaced file is another conversation, which starts from one page, and
+            // any reload of the old one is dropped with it.
             if let Some(conversation) = self.conversation_for_mut(target) {
                 *conversation = FollowedConversation::new(transcript, generation);
             }
         }
 
-        // A line that cannot be parsed is logged and skipped: a transcript read while it
-        // is being written can end in a line that never becomes valid, and the rest of the
-        // batch is still worth absorbing.
-        let first_unnoted_line = noted_through.map_or(0, |(first_line_start, noted_through)| {
-            first_line_from_offset(&progress.lines, first_line_start, noted_through)
-        });
-        let mut records = Vec::new();
-        let mut first_unnoted_record = None;
-        for (index, line) in progress.lines.iter().enumerate() {
-            if index >= first_unnoted_line {
-                first_unnoted_record.get_or_insert(records.len());
-            }
-            if let Some(record) = parse_record(line).log_err().flatten() {
-                records.push(record);
-            }
-        }
+        let records = parse_lines(&progress.lines);
         let absorbed_any = !records.is_empty();
 
-        let reload_caught_up = {
+        {
             let Some(conversation) = self.conversation_for_mut(target) else {
                 return;
             };
-            match conversation.reload.as_mut().filter(|_| reloading) {
-                Some(reload) => {
-                    reload.transcript.absorb(records.clone());
-                    if progress.start_offset == 0 {
-                        reload.skipped_bytes = progress.skipped_bytes;
-                    }
-                }
-                None => {
-                    conversation.transcript.absorb(records.clone());
-                    if progress.start_offset == 0 || progress.restarted {
-                        conversation.skipped_bytes = progress.skipped_bytes;
-                    }
-                }
+            conversation.transcript.absorb(records.clone());
+            if progress.start_offset == 0 || progress.restarted {
+                conversation.skipped_bytes = progress.skipped_bytes;
             }
-            let complete_lines_end = progress
-                .offset
-                .saturating_sub(progress.pending.len() as u64);
             conversation.path = progress.path;
             conversation.offset = progress.offset;
             conversation.pending = progress.pending;
-            reloading && complete_lines_end >= conversation.noted_through
-        };
-        if reload_caught_up {
-            let generation = self.start_transcript();
-            if let Some(conversation) = self.conversation_for_mut(target)
-                && let Some(reload) = conversation.reload.take()
-            {
-                conversation.transcript = reload.transcript;
-                conversation.generation = generation;
-                conversation.skipped_bytes = reload.skipped_bytes;
-            }
         }
 
         if matches!(target, TranscriptTarget::Main) {
-            let unnoted = records
-                .get(first_unnoted_record.unwrap_or(records.len())..)
-                .unwrap_or_default();
-            note_transcript_into_live(&mut self.live, unnoted);
+            note_transcript_into_live(&mut self.live, &records);
         }
 
-        if absorbed_any || progress.restarted || reloading || path_changed || cleared_error {
+        if absorbed_any || progress.restarted || path_changed || cleared_error {
             cx.notify();
         }
     }
+
+    /// Absorbs one chunk of a conversation being read again with more history, and puts
+    /// the reload on screen once it has read every complete line the conversation had.
+    fn apply_reload_progress(
+        &mut self,
+        session_id: &str,
+        target: &TranscriptTarget,
+        progress: Result<TailProgress>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(target, TranscriptTarget::Subagent { .. }) && &self.transcript_target != target
+        {
+            return;
+        }
+        if self.followed_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        let progress = match progress {
+            Ok(progress) => progress,
+            Err(error) => {
+                self.error = Some((
+                    ErrorSource::Transcript,
+                    format!("Reading earlier history: {error:#}").into(),
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        // A file that shrank is read again by the conversation's own read, which drops
+        // this reload along with the conversation it was for.
+        if progress.restarted {
+            return;
+        }
+
+        let records = parse_lines(&progress.lines);
+        let caught_up = {
+            let Some(conversation) = self.conversation_for_mut(target) else {
+                return;
+            };
+            let conversation_end = conversation
+                .offset
+                .saturating_sub(conversation.pending.len() as u64);
+            let Some(reload) = conversation
+                .reload
+                .as_mut()
+                .filter(|reload| reload.offset == progress.start_offset)
+            else {
+                return;
+            };
+            reload.transcript.absorb(records.clone());
+            if progress.start_offset == 0 {
+                reload.skipped_bytes = progress.skipped_bytes;
+            }
+            reload.offset = progress.offset;
+            reload.pending = progress.pending;
+            progress.offset.saturating_sub(reload.pending.len() as u64) >= conversation_end
+        };
+        if !caught_up {
+            return;
+        }
+
+        let generation = self.start_transcript();
+        let Some(conversation) = self.conversation_for_mut(target) else {
+            return;
+        };
+        let Some(reload) = conversation.reload.take() else {
+            return;
+        };
+        // The chunk that caught up can reach past where the conversation's own read had
+        // got to. The records it read there are the ones the conversation does not hold,
+        // and they are news that read would have noted.
+        let unseen: Vec<TranscriptRecord> = records
+            .into_iter()
+            .filter(|record| {
+                record
+                    .uuid
+                    .as_deref()
+                    .is_some_and(|uuid| !conversation.transcript.contains_uuid(uuid))
+            })
+            .collect();
+        conversation.transcript = reload.transcript;
+        conversation.generation = generation;
+        conversation.skipped_bytes = reload.skipped_bytes;
+        conversation.offset = reload.offset;
+        conversation.pending = reload.pending;
+        if matches!(target, TranscriptTarget::Main) {
+            note_transcript_into_live(&mut self.live, &unseen);
+        }
+        cx.notify();
+    }
 }
 
-/// The index of the first line of a read that begins at or after `boundary` in the file,
-/// given where the first of them begins; `lines.len()` when none does. Counted from each
-/// line's length, which is its length in the file unless the line held bytes that were
-/// not UTF-8 and were replaced.
-fn first_line_from_offset(lines: &[String], first_line_start: u64, boundary: u64) -> usize {
-    let mut line_start = first_line_start;
-    for (index, line) in lines.iter().enumerate() {
-        if line_start >= boundary {
-            return index;
-        }
-        line_start = line_start.saturating_add(line.len() as u64 + 1);
-    }
-    lines.len()
+/// A line that cannot be parsed is logged and skipped: a transcript read while it is being
+/// written can end in a line that never becomes valid, and the rest of the batch is still
+/// worth absorbing.
+fn parse_lines(lines: &[String]) -> Vec<TranscriptRecord> {
+    lines
+        .iter()
+        .filter_map(|line| parse_record(line).log_err().flatten())
+        .collect()
 }
 
 fn note_transcript_into_live(live: &mut LiveState, records: &[TranscriptRecord]) {
@@ -3993,6 +4037,101 @@ mod tests {
         assert_eq!(
             store.read_with(cx, |store, _| active_uuids(store)),
             expected[after_huge..]
+        );
+
+        std::fs::remove_dir_all(&home_directory).ok();
+    }
+
+    /// A transcript replaced by a shorter file while earlier history is being read is a
+    /// new conversation, and it is what the panel shows, rather than the old one waiting
+    /// for a reload that can never read as far as it had.
+    #[gpui::test]
+    async fn a_transcript_replaced_during_a_reload_is_read_as_the_new_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let home_directory = temporary_directory("long-transcript-replaced");
+        let transcript_path = write_transcript(
+            &home_directory,
+            "long-session",
+            &long_conversation(3000 * FIXTURE_SCALE),
+        );
+        let store = store_following(&home_directory, "long-session", cx).await;
+        poll_until_read_through(cx);
+        assert!(store.read_with(cx, |store, _| store.transcript_skipped_bytes()) > 0);
+
+        store.update(cx, |store, cx| store.load_earlier_history(cx));
+        std::fs::write(
+            &transcript_path,
+            "{\"type\":\"user\",\"uuid\":\"fresh\",\"parentUuid\":null,\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )
+        .expect("replacing the transcript");
+        poll_until_read_through(cx);
+
+        assert_eq!(
+            store.read_with(cx, |store, _| (
+                active_uuids(store),
+                store.transcript_skipped_bytes()
+            )),
+            (vec!["fresh".to_string()], 0)
+        );
+
+        std::fs::remove_dir_all(&home_directory).ok();
+    }
+
+    /// A record appended while earlier history is being read is news, and is noted into
+    /// the live state, even though most of the file is `api-request` records the read
+    /// leaves out of what it delivers.
+    #[gpui::test]
+    async fn an_interrupt_appended_during_a_reload_ends_the_turn(cx: &mut gpui::TestAppContext) {
+        let home_directory = temporary_directory("long-transcript-reload-interrupt");
+        // Between one and two windows long, so that the reload reads the whole file from its
+        // start, and its last chunk holds both where the screen had been read to and the
+        // record appended after it.
+        let count = 1000 * FIXTURE_SCALE;
+        let api_request = format!(
+            "{{\"type\":\"api-request\",\"body\":\"{}\"}}\n",
+            "q".repeat(3000)
+        );
+        let contents: String = long_conversation(count)
+            .lines()
+            .map(|line| format!("{api_request}{line}\n"))
+            .collect();
+        let transcript_path = write_transcript(&home_directory, "long-session", &contents);
+        let store = store_following(&home_directory, "long-session", cx).await;
+        poll_until_read_through(cx);
+        write_file(
+            home_directory
+                .join(".claude")
+                .join("zed-events")
+                .join("long-session.jsonl"),
+            "{\"received_at_ms\":1,\"event\":{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"long-session\"}}\n",
+        );
+        cx.executor().advance_clock(EVENTS_POLL_INTERVAL * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| turn_name(&store.live().turn)),
+            "Running"
+        );
+
+        store.update(cx, |store, cx| store.load_earlier_history(cx));
+        let mut appended = std::fs::read(&transcript_path).expect("reading the transcript");
+        appended.extend_from_slice(
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"interrupt\",\"parentUuid\":\"m{}\",\"message\":{{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}}}\n",
+                count - 1
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&transcript_path, appended).expect("appending to the transcript");
+        poll_until_read_through(cx);
+
+        let (turn, last_uuid) = store.read_with(cx, |store, _| {
+            (turn_name(&store.live().turn), active_uuids(store).pop())
+        });
+        assert_eq!(
+            (turn, last_uuid.as_deref()),
+            ("Idle", Some("interrupt")),
+            "the interrupt appended during the reload must be on screen and end the turn"
         );
 
         std::fs::remove_dir_all(&home_directory).ok();
