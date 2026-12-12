@@ -1998,6 +1998,10 @@ impl HeadlessProject {
     ) -> Result<proto::TailClaudeTranscriptResponse> {
         let home_directory = paths::home_dir().to_path_buf();
         let request = envelope.payload;
+        let window = request
+            .window
+            .filter(|window| *window > 0)
+            .unwrap_or(u64::MAX);
 
         // A subagent tail goes through its own function, which names the file from the
         // three ids on every read. Handing the resolved path to `read_transcript_tail`
@@ -2013,12 +2017,13 @@ impl HeadlessProject {
                 let session_id = request.session_id;
                 let workflow_run_id = request.workflow_run_id;
                 cx.background_spawn(async move {
-                    remote::claude_sessions::read_subagent_transcript_tail(
+                    remote::claude_sessions::read_subagent_transcript_tail_within(
                         &home_directory,
                         &session_id,
                         &agent_id,
                         workflow_run_id.as_deref(),
                         tail_state,
+                        window,
                     )
                 })
                 .await?
@@ -2031,10 +2036,11 @@ impl HeadlessProject {
                     pending: request.pending,
                 };
                 cx.background_spawn(async move {
-                    remote::claude_sessions::read_transcript_tail(
+                    remote::claude_sessions::read_transcript_tail_within(
                         &home_directory,
                         &request.session_id,
                         tail_state,
+                        window,
                     )
                 })
                 .await?
@@ -2050,6 +2056,7 @@ impl HeadlessProject {
             pending: progress.pending,
             lines: progress.lines,
             restarted: progress.restarted,
+            skipped_bytes: progress.skipped_bytes,
         })
     }
 
@@ -2785,6 +2792,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: None,
             workflow_run_id: None,
+            window: None,
         };
         assert_eq!(
             tail_target(&request_with_path, &home_directory).unwrap(),
@@ -2799,6 +2807,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: None,
             workflow_run_id: None,
+            window: None,
         };
         assert_eq!(
             tail_target(&request_without_path, &home_directory).unwrap(),
@@ -2813,6 +2822,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: None,
             workflow_run_id: None,
+            window: None,
         };
         assert_eq!(
             tail_target(&request_with_invalid_path, &home_directory).unwrap(),
@@ -2849,6 +2859,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: Some(agent_id.to_string()),
             workflow_run_id: None,
+            window: None,
         };
 
         let result = tail_target(&request, home_directory).unwrap();
@@ -2873,6 +2884,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: Some("wf-agent".to_string()),
             workflow_run_id: Some(workflow_run_id.to_string()),
+            window: None,
         };
 
         let workflow_result = tail_target(&workflow_request, home_directory).unwrap();
@@ -2901,6 +2913,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: Some("nonexistent".to_string()),
             workflow_run_id: None,
+            window: None,
         };
 
         let result = tail_target(&request_nonexistent_agent, home_directory);
@@ -2917,6 +2930,7 @@ mod tests {
             pending: Vec::new(),
             agent_id: Some("../escape".to_string()),
             workflow_run_id: None,
+            window: None,
         };
 
         let result = tail_target(&request_invalid_agent_id, home_directory);

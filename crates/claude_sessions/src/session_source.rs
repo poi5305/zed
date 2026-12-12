@@ -23,10 +23,11 @@ use rpc::{AnyProtoClient, proto};
 use crate::session_registry::{
     self, AgentListing, CacheTtl, ChannelStatus, HookInstallOutcome, KeepAliveRecord,
     KeepAliveWrite, RegisteredSession, SessionSummary, SlashCommand, SlashCommandScope,
-    SubagentMeta, SubagentSummary, TailProgress, TailState, TranscriptSpend,
-    channel_answer_permission, channel_interrupt, channel_send_message, channel_status, now_millis,
-    read_channel_inbox_tail, read_events_tail, read_session_status, read_subagent_transcript_tail,
-    read_transcript_tail,
+    SubagentMeta, SubagentSummary, TAIL_FIRST_READ_WINDOW_BYTES, TailProgress, TailState,
+    TranscriptSpend, channel_answer_permission, channel_interrupt, channel_send_message,
+    channel_status, now_millis, read_channel_inbox_tail_within, read_events_tail_within,
+    read_session_status, read_subagent_transcript_tail, read_subagent_transcript_tail_within,
+    read_transcript_tail, read_transcript_tail_within,
 };
 
 /// The prefix of a file that was read, and whether the file went on past it.
@@ -52,6 +53,18 @@ pub trait SessionSource: Send + Sync + 'static {
     fn list_sessions(&self, project_root: Option<PathBuf>) -> Task<Result<SessionListing>>;
 
     fn tail_transcript(&self, session_id: String, state: TailState) -> Task<Result<TailProgress>>;
+
+    /// Like [`Self::tail_transcript`], with a first read that delivers only the lines in
+    /// the last `window` bytes of the file and reports how much it skipped. A source whose
+    /// far end has no way to report that reads the whole file instead.
+    fn tail_transcript_within(
+        &self,
+        session_id: String,
+        state: TailState,
+        _window: u64,
+    ) -> Task<Result<TailProgress>> {
+        self.tail_transcript(session_id, state)
+    }
 
     /// Every subagent conversation the session has spawned.
     fn list_subagents(&self, session_id: String) -> Task<Result<Vec<SubagentSummary>>>;
@@ -107,6 +120,18 @@ pub trait SessionSource: Send + Sync + 'static {
         workflow_run_id: Option<String>,
         state: TailState,
     ) -> Task<Result<TailProgress>>;
+
+    /// Like [`Self::tail_subagent`], bounded the way [`Self::tail_transcript_within`] is.
+    fn tail_subagent_within(
+        &self,
+        session_id: String,
+        agent_id: String,
+        workflow_run_id: Option<String>,
+        state: TailState,
+        _window: u64,
+    ) -> Task<Result<TailProgress>> {
+        self.tail_subagent(session_id, agent_id, workflow_run_id, state)
+    }
 
     /// Reads at most `max_bytes` of `path`, reporting whether the file continued past
     /// them.
@@ -252,6 +277,18 @@ impl SessionSource for LocalSource {
             .spawn(async move { read_transcript_tail(&home_directory, &session_id, state) })
     }
 
+    fn tail_transcript_within(
+        &self,
+        session_id: String,
+        state: TailState,
+        window: u64,
+    ) -> Task<Result<TailProgress>> {
+        let home_directory = self.home_directory.clone();
+        self.executor.spawn(async move {
+            read_transcript_tail_within(&home_directory, &session_id, state, window)
+        })
+    }
+
     fn list_subagents(&self, session_id: String) -> Task<Result<Vec<SubagentSummary>>> {
         let home_directory = self.home_directory.clone();
         self.executor.spawn(async move {
@@ -271,8 +308,14 @@ impl SessionSource for LocalSource {
 
     fn tail_events(&self, session_id: String, state: TailState) -> Task<Result<TailProgress>> {
         let home_directory = self.home_directory.clone();
-        self.executor
-            .spawn(async move { read_events_tail(&home_directory, &session_id, state) })
+        self.executor.spawn(async move {
+            read_events_tail_within(
+                &home_directory,
+                &session_id,
+                state,
+                TAIL_FIRST_READ_WINDOW_BYTES,
+            )
+        })
     }
 
     fn read_status(&self, session_id: String) -> Task<Result<Option<String>>> {
@@ -343,6 +386,27 @@ impl SessionSource for LocalSource {
         })
     }
 
+    fn tail_subagent_within(
+        &self,
+        session_id: String,
+        agent_id: String,
+        workflow_run_id: Option<String>,
+        state: TailState,
+        window: u64,
+    ) -> Task<Result<TailProgress>> {
+        let home_directory = self.home_directory.clone();
+        self.executor.spawn(async move {
+            read_subagent_transcript_tail_within(
+                &home_directory,
+                &session_id,
+                &agent_id,
+                workflow_run_id.as_deref(),
+                state,
+                window,
+            )
+        })
+    }
+
     fn read_file(&self, path: PathBuf, max_bytes: u64) -> Task<Result<FileContents>> {
         self.executor
             .spawn(async move { read_file_prefix(&path, max_bytes) })
@@ -402,8 +466,14 @@ impl SessionSource for LocalSource {
 
     fn tail_channel_inbox(&self, claude_pid: u32, state: TailState) -> Task<Result<TailProgress>> {
         let home_directory = self.home_directory.clone();
-        self.executor
-            .spawn(async move { read_channel_inbox_tail(&home_directory, claude_pid, state) })
+        self.executor.spawn(async move {
+            read_channel_inbox_tail_within(
+                &home_directory,
+                claude_pid,
+                state,
+                TAIL_FIRST_READ_WINDOW_BYTES,
+            )
+        })
     }
 
     fn list_agents(&self) -> Task<Result<Vec<AgentListing>>> {
@@ -516,6 +586,58 @@ impl RemoteSource {
     }
 }
 
+impl RemoteSource {
+    /// A server that predates `window` ignores it and answers with the whole file and no
+    /// skipped bytes, which reads exactly as an unwindowed tail did.
+    fn request_transcript_tail(
+        &self,
+        session_id: String,
+        state: TailState,
+        window: Option<u64>,
+    ) -> Task<Result<TailProgress>> {
+        let request = self.client.request(proto::TailClaudeTranscript {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            session_id,
+            path: state.path.as_deref().map(path_to_wire),
+            offset: state.offset,
+            pending: state.pending,
+            // The main conversation is what an absent agent id asks for; a subagent is
+            // asked for by `tail_subagent`.
+            agent_id: None,
+            workflow_run_id: None,
+            window,
+        });
+
+        self.executor
+            .spawn(async move { Ok(tail_progress_from_proto(request.await?)) })
+    }
+
+    fn request_subagent_tail(
+        &self,
+        session_id: String,
+        agent_id: String,
+        workflow_run_id: Option<String>,
+        state: TailState,
+        window: Option<u64>,
+    ) -> Task<Result<TailProgress>> {
+        let request = self.client.request(proto::TailClaudeTranscript {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            session_id,
+            // No path is sent at all: the far end names the agent's transcript from the
+            // ids, and a path from this side is not evidence of anything it should open.
+            path: None,
+            offset: state.offset,
+            pending: state.pending,
+            agent_id: Some(agent_id),
+            workflow_run_id,
+            window,
+        });
+
+        self.executor
+            .spawn(async move { Ok(tail_progress_from_proto(request.await?)) })
+    }
+}
+
 impl SessionSource for RemoteSource {
     fn list_sessions(&self, project_root: Option<PathBuf>) -> Task<Result<SessionListing>> {
         let request = self.client.request(proto::ListClaudeSessions {
@@ -528,20 +650,16 @@ impl SessionSource for RemoteSource {
     }
 
     fn tail_transcript(&self, session_id: String, state: TailState) -> Task<Result<TailProgress>> {
-        let request = self.client.request(proto::TailClaudeTranscript {
-            project_id: proto::REMOTE_SERVER_PROJECT_ID,
-            session_id,
-            path: state.path.as_deref().map(path_to_wire),
-            offset: state.offset,
-            pending: state.pending,
-            // The main conversation is what an absent agent id asks for; a subagent is
-            // asked for by `tail_subagent`.
-            agent_id: None,
-            workflow_run_id: None,
-        });
+        self.request_transcript_tail(session_id, state, None)
+    }
 
-        self.executor
-            .spawn(async move { Ok(tail_progress_from_proto(request.await?)) })
+    fn tail_transcript_within(
+        &self,
+        session_id: String,
+        state: TailState,
+        window: u64,
+    ) -> Task<Result<TailProgress>> {
+        self.request_transcript_tail(session_id, state, Some(window))
     }
 
     fn list_subagents(&self, session_id: String) -> Task<Result<Vec<SubagentSummary>>> {
@@ -710,20 +828,18 @@ impl SessionSource for RemoteSource {
         workflow_run_id: Option<String>,
         state: TailState,
     ) -> Task<Result<TailProgress>> {
-        let request = self.client.request(proto::TailClaudeTranscript {
-            project_id: proto::REMOTE_SERVER_PROJECT_ID,
-            session_id,
-            // No path is sent at all: the far end names the agent's transcript from the
-            // ids, and a path from this side is not evidence of anything it should open.
-            path: None,
-            offset: state.offset,
-            pending: state.pending,
-            agent_id: Some(agent_id),
-            workflow_run_id,
-        });
+        self.request_subagent_tail(session_id, agent_id, workflow_run_id, state, None)
+    }
 
-        self.executor
-            .spawn(async move { Ok(tail_progress_from_proto(request.await?)) })
+    fn tail_subagent_within(
+        &self,
+        session_id: String,
+        agent_id: String,
+        workflow_run_id: Option<String>,
+        state: TailState,
+        window: u64,
+    ) -> Task<Result<TailProgress>> {
+        self.request_subagent_tail(session_id, agent_id, workflow_run_id, state, Some(window))
     }
 
     fn read_attachment(
@@ -1095,6 +1211,9 @@ fn events_progress_from_proto(response: proto::TailClaudeEventsResponse) -> Tail
         pending: response.pending,
         lines: response.lines,
         restarted: response.restarted,
+        // The remote server's reads are unwindowed, and its protocol has no field to
+        // say otherwise.
+        skipped_bytes: 0,
     }
 }
 
@@ -1108,6 +1227,9 @@ fn channel_inbox_progress_from_proto(
         pending: response.pending,
         lines: response.lines,
         restarted: response.restarted,
+        // The remote server's reads are unwindowed, and its protocol has no field to
+        // say otherwise.
+        skipped_bytes: 0,
     }
 }
 
@@ -1133,6 +1255,7 @@ fn tail_progress_from_proto(response: proto::TailClaudeTranscriptResponse) -> Ta
         pending: response.pending,
         lines: response.lines,
         restarted: response.restarted,
+        skipped_bytes: response.skipped_bytes,
     }
 }
 
@@ -1454,6 +1577,7 @@ mod tests {
             pending: b"{\"type\":\"user\"".to_vec(),
             lines: vec!["{\"type\":\"assistant\"}".to_string()],
             restarted: true,
+            skipped_bytes: 0,
         });
 
         assert_eq!(
@@ -1476,6 +1600,7 @@ mod tests {
             pending: Vec::new(),
             lines: Vec::new(),
             restarted: false,
+            skipped_bytes: 0,
         });
 
         assert_eq!(

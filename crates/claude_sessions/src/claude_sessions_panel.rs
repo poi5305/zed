@@ -5715,6 +5715,7 @@ impl ClaudeSessionsPanel {
         let showing = self.show_tool_calls;
         let showing_costs = self.show_costs;
         let showing_history = self.show_full_history;
+        let unread_history_bytes = self.store.read(cx).transcript_skipped_bytes();
         let pending_agents = self.pending_background_agents();
         let narrow = panel_is_narrow(window);
 
@@ -5978,6 +5979,20 @@ impl ClaudeSessionsPanel {
                             .tooltip(Tooltip::text("Show full history"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_full_history(cx))),
                     )
+                    .when(unread_history_bytes > 0, |this| {
+                        this.child(
+                            Button::new("claude-session-earlier-history", "Load earlier history")
+                                .label_size(LabelSize::XSmall)
+                                .tooltip(Tooltip::text(format!(
+                                    "{:.1} MB of older messages are not loaded",
+                                    unread_history_bytes as f64 / (1024.0 * 1024.0)
+                                )))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store
+                                        .update(cx, |store, cx| store.load_earlier_history(cx));
+                                })),
+                        )
+                    })
                     .child(
                         IconButton::new("claude-session-costs", IconName::CurrencyDollar)
                             .icon_size(IconSize::Small)
@@ -15654,6 +15669,7 @@ mod tests {
                 pending: Vec::new(),
                 lines: delivered,
                 restarted: false,
+                skipped_bytes: 0,
             }))
         }
     }
@@ -15763,6 +15779,7 @@ mod tests {
                 pending: state.pending,
                 lines: Vec::new(),
                 restarted: false,
+                skipped_bytes: 0,
             }))
         }
 
@@ -15893,6 +15910,7 @@ mod tests {
                 pending: state.pending,
                 lines: Vec::new(),
                 restarted: false,
+                skipped_bytes: 0,
             }))
         }
     }

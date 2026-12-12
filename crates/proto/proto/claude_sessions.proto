@@ -275,6 +275,9 @@ message TailClaudeTranscript {
   // the tail targets the subagent conversation of that workflow run.
   optional string agent_id = 6;
   optional string workflow_run_id = 7;
+  // When set and nonzero, a read from the start of the file delivers only the lines in its
+  // last `window` bytes. Absent or 0 reads the whole file, as servers before it did.
+  optional uint64 window = 8;
 }
 
 // Incremental transcript updates and progress state for a Claude Code session.
@@ -285,6 +288,9 @@ message TailClaudeTranscriptResponse {
   bytes pending = 4;
   repeated string lines = 5;
   bool restarted = 6;
+  // How many bytes at the start of the file a windowed read passed over. Always 0 from a
+  // server that does not know `window`.
+  uint64 skipped_bytes = 7;
 }
 
 // Request to read the head of an offloaded tool output file, or of a file a session
