@@ -86,6 +86,9 @@ message ListClaudeSubagentsResponse {
 message ListClaudeSubagentsForSessions {
   uint64 project_id = 1;
   repeated string session_ids = 2;
+  // The fingerprint of the last listing the client holds. When the listing has not
+  // changed since, the host answers `unchanged` with no sessions.
+  optional uint64 known_fingerprint = 3;
 }
 
 message ClaudeSubagentsOfSession {
@@ -95,6 +98,9 @@ message ClaudeSubagentsOfSession {
 
 message ListClaudeSubagentsForSessionsResponse {
   repeated ClaudeSubagentsOfSession by_session = 1;
+  // Absent from a host that predates it, which always sends the whole listing.
+  optional uint64 fingerprint = 2;
+  bool unchanged = 3;
 }
 
 // One row of `claude agents --json`.

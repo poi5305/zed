@@ -13,6 +13,7 @@ use std::{
     fs,
     io::Read as _,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, Result};
@@ -578,11 +579,20 @@ impl SessionSource for LocalSource {
 pub struct RemoteSource {
     client: AnyProtoClient,
     executor: BackgroundExecutor,
+    /// The last subagent listing the host sent, with its fingerprint, so that the next
+    /// request can be answered "unchanged" instead of with the whole listing again.
+    subagent_listing: Arc<Mutex<Option<SubagentListing>>>,
 }
+
+type SubagentListing = (u64, Arc<HashMap<String, Vec<SubagentSummary>>>);
 
 impl RemoteSource {
     pub fn new(client: AnyProtoClient, executor: BackgroundExecutor) -> Self {
-        Self { client, executor }
+        Self {
+            client,
+            executor,
+            subagent_listing: Arc::default(),
+        }
     }
 }
 
@@ -684,13 +694,25 @@ impl SessionSource for RemoteSource {
         &self,
         session_ids: Vec<String>,
     ) -> Task<Result<HashMap<String, Vec<SubagentSummary>>>> {
+        let known_listing = self
+            .subagent_listing
+            .lock()
+            .ok()
+            .and_then(|listing| listing.clone());
         let request = self.client.request(proto::ListClaudeSubagentsForSessions {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
             session_ids: session_ids.clone(),
+            known_fingerprint: known_listing.as_ref().map(|(fingerprint, _)| *fingerprint),
         });
+        let subagent_listing = self.subagent_listing.clone();
 
         self.executor.spawn(async move {
             let response = request.await?;
+            if response.unchanged {
+                return known_listing
+                    .map(|(_, subagents_by_session)| (*subagents_by_session).clone())
+                    .context("the host called a subagent listing unchanged that was never sent");
+            }
             let mut subagents_by_session = session_ids
                 .into_iter()
                 .map(|session_id| (session_id, Vec::new()))
@@ -704,6 +726,11 @@ impl SessionSource for RemoteSource {
                         .map(subagent_summary_from_proto)
                         .collect(),
                 );
+            }
+            if let Some(fingerprint) = response.fingerprint
+                && let Ok(mut listing) = subagent_listing.lock()
+            {
+                *listing = Some((fingerprint, Arc::new(subagents_by_session.clone())));
             }
             Ok(subagents_by_session)
         })

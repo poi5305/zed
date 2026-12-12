@@ -1652,6 +1652,7 @@ impl HeadlessProject {
     ) -> Result<proto::ListClaudeSubagentsForSessionsResponse> {
         let home_directory = paths::home_dir().to_path_buf();
         let session_ids = envelope.payload.session_ids;
+        let known_fingerprint = envelope.payload.known_fingerprint;
 
         let by_session = cx
             .background_spawn({
@@ -1666,15 +1667,16 @@ impl HeadlessProject {
             })
             .await?;
 
-        Ok(proto::ListClaudeSubagentsForSessionsResponse {
-            by_session: by_session
+        Ok(subagent_listing_response(
+            by_session
                 .into_iter()
                 .map(|(session_id, subagents)| proto::ClaudeSubagentsOfSession {
                     session_id,
                     subagents: subagents.into_iter().map(claude_subagent_proto).collect(),
                 })
                 .collect(),
-        })
+            known_fingerprint,
+        ))
     }
 
     async fn handle_list_claude_agents(
@@ -2442,6 +2444,31 @@ fn find_venv_python(working_directory: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Every client polls this listing about once a second per open session, and it is
+/// usually the same as last time; a client that already holds it gets `unchanged`
+/// instead of the whole listing again.
+fn subagent_listing_response(
+    mut by_session: Vec<proto::ClaudeSubagentsOfSession>,
+    known_fingerprint: Option<u64>,
+) -> proto::ListClaudeSubagentsForSessionsResponse {
+    use proto::Message as _;
+    use std::hash::Hasher as _;
+
+    by_session.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+    let mut hasher = std::hash::DefaultHasher::new();
+    for of_session in &by_session {
+        hasher.write(&of_session.encode_length_delimited_to_vec());
+    }
+    let fingerprint = hasher.finish();
+
+    let unchanged = known_fingerprint == Some(fingerprint);
+    proto::ListClaudeSubagentsForSessionsResponse {
+        by_session: if unchanged { Vec::new() } else { by_session },
+        fingerprint: Some(fingerprint),
+        unchanged,
+    }
+}
+
 fn claude_subagent_proto(
     summary: remote::claude_sessions::SubagentSummary,
 ) -> proto::ClaudeSubagent {
@@ -2774,6 +2801,60 @@ mod tests {
                 outcome
             );
         }
+    }
+
+    #[test]
+    fn test_subagent_listing_is_sent_again_only_when_it_changes() {
+        let of_session = |session_id: &str, agent_ids: &[&str]| proto::ClaudeSubagentsOfSession {
+            session_id: session_id.to_string(),
+            subagents: agent_ids
+                .iter()
+                .map(|agent_id| proto::ClaudeSubagent {
+                    agent_id: agent_id.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+
+        let first = subagent_listing_response(
+            vec![of_session("b", &["agent-2"]), of_session("a", &["agent-1"])],
+            None,
+        );
+        assert!(!first.unchanged);
+        assert_eq!(first.by_session.len(), 2);
+        let fingerprint = first
+            .fingerprint
+            .expect("a listing always carries its fingerprint");
+
+        let same_in_another_order = subagent_listing_response(
+            vec![of_session("a", &["agent-1"]), of_session("b", &["agent-2"])],
+            Some(fingerprint),
+        );
+        assert!(same_in_another_order.unchanged);
+        assert!(same_in_another_order.by_session.is_empty());
+        assert_eq!(same_in_another_order.fingerprint, Some(fingerprint));
+
+        let with_a_new_agent = subagent_listing_response(
+            vec![
+                of_session("a", &["agent-1", "agent-3"]),
+                of_session("b", &["agent-2"]),
+            ],
+            Some(fingerprint),
+        );
+        assert!(!with_a_new_agent.unchanged);
+        assert_eq!(with_a_new_agent.by_session.len(), 2);
+        assert_ne!(with_a_new_agent.fingerprint, Some(fingerprint));
+
+        let with_a_new_session = subagent_listing_response(
+            vec![
+                of_session("a", &["agent-1"]),
+                of_session("b", &["agent-2"]),
+                of_session("c", &[]),
+            ],
+            Some(fingerprint),
+        );
+        assert!(!with_a_new_session.unchanged);
+        assert_eq!(with_a_new_session.by_session.len(), 3);
     }
 
     #[test]
