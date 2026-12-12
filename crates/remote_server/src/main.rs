@@ -3,6 +3,12 @@ use remote_server::Commands;
 use std::io::Write as _;
 use std::path::PathBuf;
 
+// musl's malloc keeps the memory the Claude-session polls churn through, so a static musl
+// server grew by gigabytes a day under a load where the glibc build stays flat.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(disable_version_flag = true)]
 struct Cli {

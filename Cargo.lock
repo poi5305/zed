@@ -15209,6 +15209,7 @@ dependencies = [
  "libc",
  "log",
  "lsp",
+ "mimalloc",
  "net",
  "node_runtime",
  "paths",
