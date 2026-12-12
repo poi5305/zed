@@ -340,11 +340,19 @@ struct FollowedConversation {
     /// passed over, none of which are in `transcript`.
     skipped_bytes: u64,
     /// The conversation is being read again from the start with a larger window. What is
-    /// on screen stays until that read lands, and is replaced by it then.
-    replace_on_next_read: bool,
-    /// While `replace_on_next_read` is set: where in the file the records already absorbed
-    /// end. Those were noted into the live state when they arrived.
+    /// on screen stays until that read has caught up with it, and is replaced by it then.
+    reload: Option<Reload>,
+    /// While `reload` is set: where in the file the records already absorbed end. Those
+    /// were noted into the live state when they arrived.
     noted_through: u64,
+}
+
+/// What a conversation read again with more history has gathered so far. A read arrives in
+/// chunks, and a conversation drawn from the first few of them would end long before the
+/// one it replaces.
+struct Reload {
+    transcript: Transcript,
+    skipped_bytes: u64,
 }
 
 impl FollowedConversation {
@@ -357,7 +365,7 @@ impl FollowedConversation {
             pending: Vec::new(),
             window: TAIL_FIRST_READ_WINDOW_BYTES,
             skipped_bytes: 0,
-            replace_on_next_read: false,
+            reload: None,
             noted_through: 0,
         }
     }
@@ -1112,7 +1120,7 @@ impl ClaudeSessionStore {
         let Some(conversation) = self.conversation_for_mut(&target) else {
             return;
         };
-        if conversation.skipped_bytes == 0 || conversation.replace_on_next_read {
+        if conversation.skipped_bytes == 0 || conversation.reload.is_some() {
             return;
         }
         let delivered = conversation
@@ -1131,7 +1139,13 @@ impl ClaudeSessionStore {
         // apart from the one this starts and dropped when it lands.
         conversation.offset = 0;
         conversation.pending.clear();
-        conversation.replace_on_next_read = true;
+        conversation.reload = Some(Reload {
+            transcript: match target {
+                TranscriptTarget::Main => Transcript::new(),
+                TranscriptTarget::Subagent { .. } => Transcript::for_sidechain(),
+            },
+            skipped_bytes: 0,
+        });
         cx.notify();
     }
 
@@ -2949,18 +2963,29 @@ impl ClaudeSessionStore {
         }
 
         let path_changed = conversation.path != progress.path;
-        let reloading = conversation.replace_on_next_read;
-        let window = conversation.window;
-        // A read that replaces the conversation on screen delivers its records again.
-        let noted_through =
-            (reloading && !progress.restarted).then_some(conversation.noted_through);
+        let reloading = conversation.reload.is_some() && !progress.restarted;
+        // A read that replaces the conversation on screen delivers its records again, and
+        // only the ones past where it had been read to are news. Each chunk is placed in
+        // the file by where its first line began: the skipped bytes for the first chunk,
+        // and for a later one the offset it was read from less the unfinished line it
+        // carried over.
+        let noted_through = reloading.then(|| {
+            let first_line_start = if progress.start_offset == 0 {
+                progress.skipped_bytes
+            } else {
+                progress
+                    .start_offset
+                    .saturating_sub(conversation.pending.len() as u64)
+            };
+            (first_line_start, conversation.noted_through)
+        });
 
         // Cleared by a read that is actually absorbed rather than by any read that
         // succeeds, so that a stale one cannot report the transcript as readable again.
         let cleared_error = self.take_error_from(ErrorSource::Transcript);
         self.clock.last_transcript_ok_ms = Some(Self::clock_ms());
 
-        if progress.restarted || reloading {
+        if progress.restarted {
             // Counted before the transcript is borrowed: the counter is shared by both
             // conversations and lives beside them.
             let generation = self.start_transcript();
@@ -2968,20 +2993,17 @@ impl ClaudeSessionStore {
                 TranscriptTarget::Main => Transcript::new(),
                 TranscriptTarget::Subagent { .. } => Transcript::for_sidechain(),
             };
+            // A replaced file is another conversation, which starts from one page.
             if let Some(conversation) = self.conversation_for_mut(target) {
                 *conversation = FollowedConversation::new(transcript, generation);
-                // A replaced file is another conversation, which starts from one page.
-                if !progress.restarted {
-                    conversation.window = window;
-                }
             }
         }
 
         // A line that cannot be parsed is logged and skipped: a transcript read while it
         // is being written can end in a line that never becomes valid, and the rest of the
         // batch is still worth absorbing.
-        let first_unnoted_line = noted_through.map_or(0, |noted_through| {
-            first_line_from_offset(&progress.lines, progress.skipped_bytes, noted_through)
+        let first_unnoted_line = noted_through.map_or(0, |(first_line_start, noted_through)| {
+            first_line_from_offset(&progress.lines, first_line_start, noted_through)
         });
         let mut records = Vec::new();
         let mut first_unnoted_record = None;
@@ -2995,17 +3017,41 @@ impl ClaudeSessionStore {
         }
         let absorbed_any = !records.is_empty();
 
-        {
+        let reload_caught_up = {
             let Some(conversation) = self.conversation_for_mut(target) else {
                 return;
             };
-            conversation.transcript.absorb(records.clone());
-            if progress.start_offset == 0 || progress.restarted {
-                conversation.skipped_bytes = progress.skipped_bytes;
+            match conversation.reload.as_mut().filter(|_| reloading) {
+                Some(reload) => {
+                    reload.transcript.absorb(records.clone());
+                    if progress.start_offset == 0 {
+                        reload.skipped_bytes = progress.skipped_bytes;
+                    }
+                }
+                None => {
+                    conversation.transcript.absorb(records.clone());
+                    if progress.start_offset == 0 || progress.restarted {
+                        conversation.skipped_bytes = progress.skipped_bytes;
+                    }
+                }
             }
+            let complete_lines_end = progress
+                .offset
+                .saturating_sub(progress.pending.len() as u64);
             conversation.path = progress.path;
             conversation.offset = progress.offset;
             conversation.pending = progress.pending;
+            reloading && complete_lines_end >= conversation.noted_through
+        };
+        if reload_caught_up {
+            let generation = self.start_transcript();
+            if let Some(conversation) = self.conversation_for_mut(target)
+                && let Some(reload) = conversation.reload.take()
+            {
+                conversation.transcript = reload.transcript;
+                conversation.generation = generation;
+                conversation.skipped_bytes = reload.skipped_bytes;
+            }
         }
 
         if matches!(target, TranscriptTarget::Main) {
@@ -3803,6 +3849,15 @@ mod tests {
         store
     }
 
+    /// Runs the transcript poll until a long file has arrived to its end: a read comes in
+    /// chunks, one a poll.
+    fn poll_until_read_through(cx: &mut gpui::TestAppContext) {
+        for _ in 0..32 {
+            cx.executor().advance_clock(TRANSCRIPT_POLL_INTERVAL);
+            cx.run_until_parked();
+        }
+    }
+
     /// The first read of a long transcript delivers its end only, and the rest arrives
     /// a page at a time when asked for, in file order, without the conversation on screen
     /// losing its leaf.
@@ -3816,6 +3871,7 @@ mod tests {
         let record_bytes = contents.len() / count;
         write_transcript(&home_directory, "long-session", &contents);
         let store = store_following(&home_directory, "long-session", cx).await;
+        poll_until_read_through(cx);
 
         let (first_uuids, first_skipped, first_generation) = store.read_with(cx, |store, _| {
             (
@@ -3845,8 +3901,14 @@ mod tests {
             delivered,
             "the conversation on screen stays until the larger read lands"
         );
-        cx.executor().advance_clock(TRANSCRIPT_POLL_INTERVAL * 2);
+        cx.executor().advance_clock(TRANSCRIPT_POLL_INTERVAL);
         cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| active_uuids(store).len()),
+            delivered,
+            "the conversation on screen stays while the larger read is still arriving in chunks"
+        );
+        poll_until_read_through(cx);
 
         let (uuids, skipped, generation) = store.read_with(cx, |store, _| {
             (
@@ -3903,6 +3965,7 @@ mod tests {
         }
         write_transcript(&home_directory, "huge-line-session", &contents);
         let store = store_following(&home_directory, "huge-line-session", cx).await;
+        poll_until_read_through(cx);
 
         let mut skipped_after_each_click = Vec::new();
         for _ in 0..4 {
@@ -3912,8 +3975,7 @@ mod tests {
                 break;
             }
             store.update(cx, |store, cx| store.load_earlier_history(cx));
-            cx.executor().advance_clock(TRANSCRIPT_POLL_INTERVAL * 2);
-            cx.run_until_parked();
+            poll_until_read_through(cx);
         }
         assert_eq!(
             skipped_after_each_click.last().copied(),
@@ -3921,9 +3983,16 @@ mod tests {
             "skipped_bytes before the first read and after each of up to 3 clicks: {skipped_after_each_click:?}; the file is {} bytes",
             contents.len()
         );
+        // A line longer than the unfinished line a tail keeps never arrives when the file
+        // is read in chunks, and the chain the conversation is drawn back along ends at
+        // the record that named it as its parent.
+        let after_huge = expected
+            .iter()
+            .position(|uuid| uuid == "huge")
+            .map_or(0, |huge| huge + 1);
         assert_eq!(
             store.read_with(cx, |store, _| active_uuids(store)),
-            expected
+            expected[after_huge..]
         );
 
         std::fs::remove_dir_all(&home_directory).ok();
@@ -3954,6 +4023,7 @@ mod tests {
         );
         let transcript_path = write_transcript(&home_directory, "long-session", &contents);
         let store = store_following(&home_directory, "long-session", cx).await;
+        poll_until_read_through(cx);
 
         write_file(
             home_directory
@@ -3974,8 +4044,7 @@ mod tests {
         );
 
         store.update(cx, |store, cx| store.load_earlier_history(cx));
-        cx.executor().advance_clock(TRANSCRIPT_POLL_INTERVAL * 2);
-        cx.run_until_parked();
+        poll_until_read_through(cx);
         let (turn, records) = store.read_with(cx, |store, _| {
             (turn_name(&store.live().turn), active_uuids(store).len())
         });

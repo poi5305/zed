@@ -935,8 +935,8 @@ fn read_appended_lines(
         let mut file =
             fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
 
-        let fresh_read = state.offset == 0 && state.pending.is_empty();
-        let window_start = (fresh_read && size > window).then(|| size - window);
+        let window_start =
+            (state.offset == 0 && state.pending.is_empty() && size > window).then(|| size - window);
         // The line the window begins inside of is looked for no further back than the
         // longest unfinished line a tail keeps, which is what keeps this read bounded.
         let read_from = window_start.map_or(state.offset, |window_start| {
@@ -945,14 +945,11 @@ fn read_appended_lines(
         file.seek(SeekFrom::Start(read_from))
             .with_context(|| format!("seeking in {}", path.display()))?;
 
-        // A first read bounded by a window is delivered whole: the window already bounds it,
-        // and the store replaces the conversation on screen with it, which it can only do
-        // once and only with every record up to the end it had been showing.
-        let read_limit = if fresh_read && window != u64::MAX {
-            size.saturating_sub(read_from)
-        } else {
-            TAIL_READ_CHUNK_BYTES
-        };
+        // A windowed first read must reach past the lookback, or the chunk can end before the
+        // window does and the whole lookback is dropped as one unfinished line.
+        let read_limit = window_start.map_or(TAIL_READ_CHUNK_BYTES, |window_start| {
+            (window_start - read_from).saturating_add(TAIL_READ_CHUNK_BYTES)
+        });
         let mut appended = Vec::new();
         file.take(read_limit)
             .read_to_end(&mut appended)
