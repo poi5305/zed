@@ -11906,11 +11906,12 @@ fn sent_file_key(key: &SharedString, file_index: usize) -> SharedString {
 /// Whether the panel will read this path back.
 ///
 /// The path comes out of a file format that is private to Claude Code, so it is treated
-/// as untrusted input: only an absolute path free of `..`, under the directory Claude
-/// Code keeps its transcripts and their persisted outputs in, is ever opened. A path
-/// outside it is still shown as text; it is only the offer to read the file that is
-/// withheld, because a button that reads an arbitrary file is the risk here, and one
-/// that fails is no use either.
+/// as untrusted input: only an absolute path free of `..`, under the `projects` directory
+/// of a Claude config directory (`~/.claude` or a `CLAUDE_CONFIG_DIR` such as
+/// `~/.claude-<name>`) where Claude Code keeps its transcripts and their persisted
+/// outputs, is ever opened. A path outside it is still shown as text; it is only the
+/// offer to read the file that is withheld, because a button that reads an arbitrary
+/// file is the risk here, and one that fails is no use either.
 fn persisted_output_is_loadable(path: &Path, home_directory: Option<&Path>) -> bool {
     // `None` means no scan has said yet which machine's home the path was written under.
     // There is nothing to check against then, so the offer is withheld: substituting this
@@ -11919,11 +11920,26 @@ fn persisted_output_is_loadable(path: &Path, home_directory: Option<&Path>) -> b
         return false;
     };
 
-    path.is_absolute()
-        && !path
+    if !path.is_absolute()
+        || path
             .components()
             .any(|component| component == Component::ParentDir)
-        && path.starts_with(home_directory.join(".claude").join("projects"))
+    {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(home_directory) else {
+        return false;
+    };
+    // The client cannot know the remote machine's CLAUDE_CONFIG_DIR, so any `.claude` or
+    // `.claude-*` directory directly under home passes; the server still validates the path.
+    let mut components = relative.components();
+    let in_config_dir = matches!(
+        components.next(),
+        Some(Component::Normal(name))
+            if name.to_str().is_some_and(|name| name == ".claude" || name.starts_with(".claude-"))
+    );
+    in_config_dir
+        && matches!(components.next(), Some(Component::Normal(name)) if name == "projects")
 }
 
 /// The persisted-output fields Claude Code writes beside a large tool result:
@@ -15068,6 +15084,59 @@ mod tests {
             "{} is hook output Claude Code really writes and must stay loadable",
             persisted.path.display()
         );
+    }
+
+    #[test]
+    fn a_persisted_output_under_a_claude_config_dir_is_loadable() {
+        let home = Path::new("/home/coder");
+        let cases: &[(Option<&Path>, &str, bool)] = &[
+            (
+                Some(home),
+                "/home/coder/.claude/projects/-Users-user-zed/4e2e3600/tool-results/hook-6ffb-stdout.txt",
+                true,
+            ),
+            (
+                Some(home),
+                "/home/coder/.claude-deltamon/projects/slug/sess/tool-results/out.txt",
+                true,
+            ),
+            (
+                None,
+                "/home/coder/.claude-deltamon/projects/slug/sess/tool-results/out.txt",
+                false,
+            ),
+            (Some(home), ".claude-deltamon/projects/slug/out.txt", false),
+            (
+                Some(home),
+                "/home/coder/.claude-deltamon/projects/../sessions/1.key",
+                false,
+            ),
+            (Some(home), "/tmp/tool-results/out.txt", false),
+            (
+                Some(home),
+                "/home/coder/.claude-deltamon/sessions/1.key",
+                false,
+            ),
+            (Some(home), "/home/coder/.claudex/projects/a.txt", false),
+            (
+                Some(home),
+                "/home/coder/.config/.claude-x/projects/a.txt",
+                false,
+            ),
+            (
+                Some(home),
+                "/home/coder/.claude-x/other/projects/a.txt",
+                false,
+            ),
+        ];
+        for (home_directory, path, expected) in cases {
+            assert_eq!(
+                persisted_output_is_loadable(Path::new(path), *home_directory),
+                *expected,
+                "{path} with home {home_directory:?} was expected to be {}",
+                if *expected { "accepted" } else { "rejected" }
+            );
+        }
     }
 
     #[test]

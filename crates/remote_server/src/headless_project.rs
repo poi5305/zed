@@ -1467,7 +1467,8 @@ impl HeadlessProject {
                 .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
                 .collect()
         });
-        let registry_directory = paths::home_dir().join(".claude").join("sessions");
+        let registry_directory =
+            remote::claude_sessions::claude_config_directory(paths::home_dir()).join("sessions");
 
         // Scanning reads files on Linux but shells out on the other platforms,
         // so it is kept off the thread that serves the rest of the session.
@@ -2529,7 +2530,8 @@ fn transcript_path_to_follow(
     home_directory: &Path,
 ) -> Option<PathBuf> {
     let path = PathBuf::from(path?);
-    let projects_directory = home_directory.join(".claude").join("projects");
+    let projects_directory =
+        remote::claude_sessions::claude_config_directory(home_directory).join("projects");
     let expected_file_name = format!("{session_id}.jsonl");
 
     let names_this_sessions_transcript = path
@@ -2611,7 +2613,8 @@ fn validate_claude_file_path(path: &Path, home_directory: &Path) -> Result<()> {
     {
         anyhow::bail!("path must not contain '..' components: {}", path.display());
     }
-    let allowed_directory = home_directory.join(".claude").join("projects");
+    let allowed_directory =
+        remote::claude_sessions::claude_config_directory(home_directory).join("projects");
     if !path.starts_with(&allowed_directory) {
         anyhow::bail!(
             "path {} is outside the allowed directory {}",

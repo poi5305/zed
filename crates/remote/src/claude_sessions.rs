@@ -525,12 +525,37 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Where Claude Code keeps an account's sessions and conversations: `<home>/.claude`,
+/// unless `CLAUDE_CONFIG_DIR` moves it, as a shell does that starts Claude under another
+/// account. The variable is this process's, so it only applies to this process's home;
+/// any other home (a test's) is read as it is.
+pub fn claude_config_directory(home_directory: &Path) -> PathBuf {
+    configured_claude_directory(
+        home_directory,
+        paths::home_dir(),
+        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    )
+}
+
+fn configured_claude_directory(
+    home_directory: &Path,
+    process_home: &Path,
+    configured: Option<PathBuf>,
+) -> PathBuf {
+    match configured {
+        Some(configured) if configured.is_absolute() && home_directory == process_home => {
+            configured
+        }
+        _ => home_directory.join(".claude"),
+    }
+}
+
 /// Locates `<home>/.claude/projects/*/<sessionId>.jsonl`.
 ///
 /// The directory under `projects` is a slug derived from the session's working directory
 /// by an undocumented rule, so the directory is searched rather than the name computed.
 pub fn find_transcript(home_directory: &Path, session_id: &str) -> Option<PathBuf> {
-    let projects_directory = home_directory.join(".claude").join("projects");
+    let projects_directory = claude_config_directory(home_directory).join("projects");
     let file_name = transcript_file_name(session_id)?;
 
     for directory_entry in fs::read_dir(projects_directory).ok()? {
@@ -625,7 +650,7 @@ const TEMPORARY_DIRECTORIES: [&str; 2] = ["/tmp", "/private/tmp"];
 /// than accepted from the caller because it is what a request to read a file is judged
 /// against: a working directory the requester supplies is no boundary at all.
 pub fn session_working_directory(home_directory: &Path, session_id: &str) -> Option<PathBuf> {
-    let registry_directory = home_directory.join(".claude").join("sessions");
+    let registry_directory = claude_config_directory(home_directory).join("sessions");
     read_registrations(&registry_directory)
         .log_err()?
         .into_iter()
@@ -690,7 +715,7 @@ pub fn slash_command_project_root(
         Some(session_id) => session_working_directory(home_directory, session_id)
             .with_context(|| format!("no session is registered as {session_id}"))?,
         None => {
-            let registry_directory = home_directory.join(".claude").join("sessions");
+            let registry_directory = claude_config_directory(home_directory).join("sessions");
             read_registrations(&registry_directory)?
                 .into_iter()
                 .map(|registration| registration.working_directory)
@@ -1442,7 +1467,7 @@ pub async fn compact_session(
     session_id: &str,
     executor: &BackgroundExecutor,
 ) -> Result<()> {
-    let registry_directory = home.join(".claude").join("sessions");
+    let registry_directory = claude_config_directory(home).join("sessions");
     // A resumed session leaves the registration of the process it replaced behind until that
     // file is cleaned up; the newest one is the process running it now.
     let registration = read_registrations(&registry_directory)?
@@ -1805,7 +1830,7 @@ pub async fn list_sessions(
     home_directory: &Path,
     project_root: Option<&Path>,
 ) -> Result<Vec<SessionSummary>> {
-    let registry_directory = home_directory.join(".claude").join("sessions");
+    let registry_directory = claude_config_directory(home_directory).join("sessions");
     let registrations = read_registrations(&registry_directory)?;
 
     let process_ids: Vec<u32> = registrations
@@ -3300,7 +3325,7 @@ pub async fn list_subagents_for_sessions(
         return Ok(subagents_by_session);
     }
 
-    let projects_directory = home_directory.join(".claude").join("projects");
+    let projects_directory = claude_config_directory(home_directory).join("projects");
     let project_entries = match fs::read_dir(&projects_directory) {
         Ok(project_entries) => project_entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3588,7 +3613,7 @@ const TASK_ID_CLOSING_TAG: &str = "</task-id>";
 /// A session's own conversation, which stays under the project it started in even after
 /// the session changes directory and writes its agents under another project.
 fn find_session_transcript(home_directory: &Path, session_id: &str) -> Option<PathBuf> {
-    let projects_directory = home_directory.join(".claude").join("projects");
+    let projects_directory = claude_config_directory(home_directory).join("projects");
     let file_name = format!("{}.jsonl", single_path_component(session_id)?);
 
     for directory_entry in fs::read_dir(projects_directory).ok()? {
@@ -3795,7 +3820,7 @@ pub fn subagent_transcript_path(
 /// directory under `projects` is a slug derived from the session's working directory by
 /// an undocumented rule.
 fn find_session_directory(home_directory: &Path, session_id: &str) -> Option<PathBuf> {
-    let projects_directory = home_directory.join(".claude").join("projects");
+    let projects_directory = claude_config_directory(home_directory).join("projects");
     let session_id = single_path_component(session_id)?;
 
     for directory_entry in fs::read_dir(projects_directory).ok()? {
@@ -5483,6 +5508,37 @@ mod tests {
     /// A line that began further back than the longest line a tail keeps is not read
     /// back to its start: the read would no longer be bounded by anything. It is
     /// dropped, and none of its bytes are handed over as a line.
+    #[test]
+    fn claude_config_dir_moves_only_this_process_home() {
+        let process_home = Path::new("/home/coder");
+        let configured = Some(PathBuf::from("/home/coder/.claude-deltamon"));
+
+        assert_eq!(
+            configured_claude_directory(process_home, process_home, configured.clone()),
+            PathBuf::from("/home/coder/.claude-deltamon")
+        );
+        assert_eq!(
+            configured_claude_directory(Path::new("/tmp/test-home"), process_home, configured),
+            PathBuf::from("/tmp/test-home/.claude"),
+            "a home other than this process's is not the one the variable describes"
+        );
+        assert_eq!(
+            configured_claude_directory(process_home, process_home, None),
+            PathBuf::from("/home/coder/.claude")
+        );
+        for unusable in ["", "relative/.claude"] {
+            assert_eq!(
+                configured_claude_directory(
+                    process_home,
+                    process_home,
+                    Some(PathBuf::from(unusable))
+                ),
+                PathBuf::from("/home/coder/.claude"),
+                "CLAUDE_CONFIG_DIR={unusable:?} must fall back to the default"
+            );
+        }
+    }
+
     #[test]
     fn a_line_starting_further_back_than_the_pending_cap_is_dropped_whole() -> Result<()> {
         let home_directory = temporary_directory("window-huge-line");
